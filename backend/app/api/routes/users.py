@@ -1,101 +1,110 @@
 import uuid
-from typing import Any
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException
-from sqlmodel import col, delete, func, select
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from psycopg.errors import UniqueViolation
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import Session, col, func, select
 
 from app import crud
 from app.api.deps import (
+    AdminWriteUser,
     CurrentUser,
+    LockedUser,
     SessionDep,
-    get_current_active_superuser,
+    require_admin_for_write,
+    require_admin_or_manager,
 )
 from app.core.config import settings
 from app.core.security import get_password_hash, verify_password
 from app.models import (
-    Item,
+    AccountEmail,
+    AdminUserUpdate,
     Message,
     UpdatePassword,
     User,
     UserCreate,
     UserPublic,
     UserRegister,
+    UserRole,
     UsersPublic,
-    UserUpdate,
     UserUpdateMe,
 )
-from app.utils import generate_new_account_email, send_email
 
 router = APIRouter(prefix="/users", tags=["users"])
 
 
+@contextmanager
+def handle_duplicate_email(
+    session: Session,
+    *,
+    status_code: int = 409,
+    detail: str = "User with this email already exists",
+) -> Iterator[None]:
+    try:
+        yield
+    except IntegrityError as exc:
+        session.rollback()
+        if (
+            isinstance(exc.orig, UniqueViolation)
+            and exc.orig.diag.constraint_name == "ix_user_email"
+        ):
+            raise HTTPException(
+                status_code=status_code,
+                detail=detail,
+            ) from exc
+        raise
+
+
 @router.get(
     "/",
-    dependencies=[Depends(get_current_active_superuser)],
+    dependencies=[Depends(require_admin_or_manager)],
     response_model=UsersPublic,
 )
-def read_users(session: SessionDep, skip: int = 0, limit: int = 100) -> Any:
-    """
-    Retrieve users.
-    """
-
-    count_statement = select(func.count()).select_from(User)
-    count = session.exec(count_statement).one()
-
+def read_users(
+    session: SessionDep,
+    skip: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=100)] = 100,
+) -> UsersPublic:
+    count = session.exec(select(func.count()).select_from(User)).one()
     statement = (
-        select(User).order_by(col(User.created_at).desc()).offset(skip).limit(limit)
+        select(User)
+        .order_by(col(User.created_at).desc().nulls_last(), col(User.id).desc())
+        .offset(skip)
+        .limit(limit)
     )
     users = session.exec(statement).all()
-
-    users_public = [UserPublic.model_validate(user) for user in users]
-    return UsersPublic(data=users_public, count=count)
+    return UsersPublic(
+        data=[UserPublic.model_validate(user) for user in users], count=count
+    )
 
 
 @router.post(
-    "/", dependencies=[Depends(get_current_active_superuser)], response_model=UserPublic
+    "/", dependencies=[Depends(require_admin_for_write)], response_model=UserPublic
 )
-def create_user(*, session: SessionDep, user_in: UserCreate) -> Any:
-    """
-    Create new user.
-    """
-    user = crud.get_user_by_email(session=session, email=user_in.email)
-    if user:
-        raise HTTPException(
-            status_code=400,
-            detail="The user with this email already exists in the system.",
-        )
-
-    user = crud.create_user(session=session, user_create=user_in)
-    if settings.emails_enabled and user_in.email:
-        email_data = generate_new_account_email(
-            email_to=user_in.email, username=user_in.email, password=user_in.password
-        )
-        send_email(
-            email_to=user_in.email,
-            subject=email_data.subject,
-            html_content=email_data.html_content,
-        )
+def create_user(*, session: SessionDep, user_in: UserCreate) -> User:
+    with handle_duplicate_email(
+        session,
+        status_code=400,
+        detail="The user with this email already exists in the system.",
+    ):
+        user = crud.create_user(session=session, user_create=user_in, commit=False)
+        if settings.emails_enabled:
+            session.add(AccountEmail(user_id=user.id, email=user.email))
+        session.commit()
+    session.refresh(user)
     return user
 
 
 @router.patch("/me", response_model=UserPublic)
 def update_user_me(
     *, session: SessionDep, user_in: UserUpdateMe, current_user: CurrentUser
-) -> Any:
-    """
-    Update own user.
-    """
-
-    if user_in.email:
-        existing_user = crud.get_user_by_email(session=session, email=user_in.email)
-        if existing_user and existing_user.id != current_user.id:
-            raise HTTPException(
-                status_code=409, detail="User with this email already exists"
-            )
-    user_data = user_in.model_dump(exclude_unset=True)
-    current_user.sqlmodel_update(user_data)
-    session.add(current_user)
-    session.commit()
+) -> User:
+    with handle_duplicate_email(session):
+        current_user.sqlmodel_update(user_in.model_dump(exclude_unset=True))
+        session.commit()
     session.refresh(current_user)
     return current_user
 
@@ -103,10 +112,7 @@ def update_user_me(
 @router.patch("/me/password", response_model=Message)
 def update_password_me(
     *, session: SessionDep, body: UpdatePassword, current_user: CurrentUser
-) -> Any:
-    """
-    Update own password.
-    """
+) -> Message:
     verified, _ = verify_password(body.current_password, current_user.hashed_password)
     if not verified:
         raise HTTPException(status_code=400, detail="Incorrect password")
@@ -122,21 +128,16 @@ def update_password_me(
 
 
 @router.get("/me", response_model=UserPublic)
-def read_user_me(current_user: CurrentUser) -> Any:
-    """
-    Get current user.
-    """
+def read_user_me(current_user: CurrentUser, response: Response) -> User:
+    response.headers["Cache-Control"] = "no-store"
     return current_user
 
 
 @router.delete("/me", response_model=Message)
-def delete_user_me(session: SessionDep, current_user: CurrentUser) -> Any:
-    """
-    Delete own user.
-    """
-    if current_user.is_superuser:
+def delete_user_me(session: SessionDep, current_user: LockedUser) -> Message:
+    if current_user.role == UserRole.admin:
         raise HTTPException(
-            status_code=403, detail="Super users are not allowed to delete themselves"
+            status_code=403, detail="Admins are not allowed to delete themselves"
         )
     session.delete(current_user)
     session.commit()
@@ -144,89 +145,75 @@ def delete_user_me(session: SessionDep, current_user: CurrentUser) -> Any:
 
 
 @router.post("/signup", response_model=UserPublic)
-def register_user(session: SessionDep, user_in: UserRegister) -> Any:
-    """
-    Create new user without the need to be logged in.
-    """
-    user = crud.get_user_by_email(session=session, email=user_in.email)
-    if user:
-        raise HTTPException(
-            status_code=400,
-            detail="The user with this email already exists in the system",
+def register_user(session: SessionDep, user_in: UserRegister) -> User:
+    detail = "The user with this email already exists in the system"
+    if crud.get_user_by_email(session=session, email=user_in.email):
+        raise HTTPException(status_code=400, detail=detail)
+    with handle_duplicate_email(session, status_code=400, detail=detail):
+        return crud.create_user(
+            session=session, user_create=UserCreate.model_validate(user_in)
         )
-    user_create = UserCreate.model_validate(user_in)
-    user = crud.create_user(session=session, user_create=user_create)
-    return user
 
 
 @router.get("/{user_id}", response_model=UserPublic)
 def read_user_by_id(
     user_id: uuid.UUID, session: SessionDep, current_user: CurrentUser
-) -> Any:
-    """
-    Get a specific user by id.
-    """
+) -> User:
+    if user_id == current_user.id:
+        return current_user
+    require_admin_or_manager(current_user)
     user = session.get(User, user_id)
-    if user == current_user:
-        return user
-    if not current_user.is_superuser:
-        raise HTTPException(
-            status_code=403,
-            detail="The user doesn't have enough privileges",
-        )
     if user is None:
         raise HTTPException(status_code=404, detail="User not found")
     return user
 
 
-@router.patch(
-    "/{user_id}",
-    dependencies=[Depends(get_current_active_superuser)],
-    response_model=UserPublic,
-)
+@router.patch("/{user_id}", response_model=UserPublic)
 def update_user(
     *,
     session: SessionDep,
+    current_user: AdminWriteUser,
     user_id: uuid.UUID,
-    user_in: UserUpdate,
-) -> Any:
-    """
-    Update a user.
-    """
-
-    db_user = session.get(User, user_id)
-    if not db_user:
+    user_in: AdminUserUpdate,
+) -> User:
+    if user_id == current_user.id and (
+        (user_in.role is not None and user_in.role != UserRole.admin)
+        or user_in.is_active is False
+    ):
         raise HTTPException(
-            status_code=404,
-            detail="The user with this id does not exist in the system",
+            status_code=403, detail="Admins cannot remove their own access"
         )
-    if user_in.email:
-        existing_user = crud.get_user_by_email(session=session, email=user_in.email)
-        if existing_user and existing_user.id != user_id:
-            raise HTTPException(
-                status_code=409, detail="User with this email already exists"
-            )
 
-    db_user = crud.update_user(session=session, db_user=db_user, user_in=user_in)
-    return db_user
-
-
-@router.delete("/{user_id}", dependencies=[Depends(get_current_active_superuser)])
-def delete_user(
-    session: SessionDep, current_user: CurrentUser, user_id: uuid.UUID
-) -> Message:
-    """
-    Delete a user.
-    """
     user = session.get(User, user_id)
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found")
-    if user == current_user:
+    if user is None:
         raise HTTPException(
-            status_code=403, detail="Super users are not allowed to delete themselves"
+            status_code=404, detail="The user with this id does not exist in the system"
         )
-    statement = delete(Item).where(col(Item.owner_id) == user_id)
-    session.exec(statement)
+
+    expected = user_in.expected_access
+    if expected is not None and (
+        (user_in.role is not None and expected.role != user.role)
+        or (user_in.is_active is not None and expected.is_active != user.is_active)
+    ):
+        raise HTTPException(
+            status_code=409, detail="User access changed. Reload and try again."
+        )
+
+    with handle_duplicate_email(session):
+        return crud.update_user(session=session, db_user=user, user_in=user_in)
+
+
+@router.delete("/{user_id}")
+def delete_user(
+    session: SessionDep, current_user: AdminWriteUser, user_id: uuid.UUID
+) -> Message:
+    if user_id == current_user.id:
+        raise HTTPException(
+            status_code=403, detail="Admins are not allowed to delete themselves"
+        )
+    user = session.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
     session.delete(user)
     session.commit()
     return Message(message="User deleted successfully")

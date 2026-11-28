@@ -1,5 +1,4 @@
 import uuid
-from typing import Any
 
 from sqlmodel import Session, select
 
@@ -7,18 +6,26 @@ from app.core.security import get_password_hash, verify_password
 from app.models import Item, ItemCreate, User, UserCreate, UserUpdate
 
 
-def create_user(*, session: Session, user_create: UserCreate) -> User:
+def create_user(
+    *, session: Session, user_create: UserCreate, commit: bool = True
+) -> User:
     db_obj = User.model_validate(
         user_create, update={"hashed_password": get_password_hash(user_create.password)}
     )
     session.add(db_obj)
-    session.commit()
-    session.refresh(db_obj)
+    if commit:
+        session.commit()
+        session.refresh(db_obj)
+    else:
+        session.flush()
     return db_obj
 
 
-def update_user(*, session: Session, db_user: User, user_in: UserUpdate) -> Any:
-    user_data = user_in.model_dump(exclude_unset=True)
+def update_user(*, session: Session, db_user: User, user_in: UserUpdate) -> User:
+    user_data = user_in.model_dump(exclude_unset=True, exclude={"expected_access"})
+    for field in ("role", "is_active"):
+        if user_data.get(field, True) is None:
+            del user_data[field]
     extra_data = {}
     if "password" in user_data:
         password = user_data["password"]
