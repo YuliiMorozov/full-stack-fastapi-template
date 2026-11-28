@@ -1,4 +1,5 @@
 import uuid
+from datetime import timedelta
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -7,7 +8,8 @@ from sqlmodel import Session, select
 from app import crud
 from app.core.config import settings
 from app.core.security import verify_password
-from app.models import User, UserCreate
+from app.models import AccountEmail, User, UserCreate, get_datetime_utc
+from app.services.account_email import deliver_account_email
 from tests.utils.user import create_random_user
 from tests.utils.utils import random_email, random_lower_string
 
@@ -19,7 +21,7 @@ def test_get_users_superuser_me(
     current_user = r.json()
     assert current_user
     assert current_user["is_active"] is True
-    assert current_user["is_superuser"]
+    assert current_user["role"] == "admin"
     assert current_user["email"] == settings.FIRST_SUPERUSER
 
 
@@ -30,7 +32,7 @@ def test_get_users_normal_user_me(
     current_user = r.json()
     assert current_user
     assert current_user["is_active"] is True
-    assert current_user["is_superuser"] is False
+    assert current_user["role"] == "member"
     assert current_user["email"] == settings.EMAIL_TEST_USER
 
 
@@ -38,7 +40,6 @@ def test_create_user_new_email(
     client: TestClient, superuser_token_headers: dict[str, str], db: Session
 ) -> None:
     with (
-        patch("app.utils.send_email", return_value=None),
         patch("app.core.config.settings.SMTP_HOST", "smtp.example.com"),
         patch("app.core.config.settings.SMTP_USER", "admin@example.com"),
     ):
@@ -55,6 +56,28 @@ def test_create_user_new_email(
         user = crud.get_user_by_email(session=db, email=username)
         assert user
         assert user.email == created_user["email"]
+
+        pending = db.get(AccountEmail, user.id)
+        assert pending is not None and pending.email == user.email
+
+        with patch(
+            "app.services.account_email.send_email", side_effect=[False, True]
+        ) as smtp:
+            now = get_datetime_utc()
+            assert deliver_account_email(now=now, user_id=user.id)
+            db.refresh(pending)
+            assert pending.attempts == 1
+            assert pending.next_attempt_at == now + timedelta(minutes=1)
+            assert not deliver_account_email(now=now, user_id=user.id)
+            assert deliver_account_email(
+                now=now + timedelta(minutes=1), user_id=user.id
+            )
+            assert smtp.call_count == 2
+            assert smtp.call_args.kwargs["email_to"] == user.email
+            assert password not in smtp.call_args.kwargs["html_content"]
+
+        db.expire_all()
+        assert db.get(AccountEmail, user.id, populate_existing=True) is None
 
 
 def test_get_existing_user_as_superuser(
@@ -457,7 +480,7 @@ def test_delete_user_me_as_superuser(
     )
     assert r.status_code == 403
     response = r.json()
-    assert response["detail"] == "Super users are not allowed to delete themselves"
+    assert response["detail"] == "Admins are not allowed to delete themselves"
 
 
 def test_delete_user_super_user(
@@ -502,7 +525,7 @@ def test_delete_user_current_super_user_error(
         headers=superuser_token_headers,
     )
     assert r.status_code == 403
-    assert r.json()["detail"] == "Super users are not allowed to delete themselves"
+    assert r.json()["detail"] == "Admins are not allowed to delete themselves"
 
 
 def test_delete_user_without_privileges(
