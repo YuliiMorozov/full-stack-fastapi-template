@@ -6,9 +6,10 @@ export default defineConfig({
 
   plugins: [
     { name: "@hey-api/client-axios", throwOnError: true },
-    { name: "@hey-api/typescript", case: "preserve" },
+    { name: "@hey-api/typescript", case: "preserve", comments: false },
     {
       name: "@hey-api/sdk",
+      comments: false,
       operations: {
         // NOTE: this doesn't allow tree-shaking
         strategy: "byTags",

@@ -2,6 +2,8 @@ import {
   type ColumnDef,
   createPaginatedRowModel,
   flexRender,
+  type OnChangeFn,
+  type PaginationState,
   type RowData,
   rowPaginationFeature,
   tableFeatures,
@@ -41,17 +43,30 @@ export type DataTableFeatures = typeof dataTableFeatures
 interface DataTableProps<TData extends RowData> {
   columns: ColumnDef<DataTableFeatures, TData>[]
   data: TData[]
+  serverPagination?: {
+    state: PaginationState
+    setPagination: OnChangeFn<PaginationState>
+    rowCount: number
+  }
 }
 
 export function DataTable<TData extends RowData>({
   columns,
   data,
+  serverPagination,
 }: DataTableProps<TData>) {
   const table = useTable({
     features: dataTableFeatures,
     data,
     columns,
+    ...(serverPagination && {
+      manualPagination: true,
+      rowCount: serverPagination.rowCount,
+      state: { pagination: serverPagination.state },
+      onPaginationChange: serverPagination.setPagination,
+    }),
   })
+  const rowCount = table.getRowCount()
 
   return (
     <div className="flex flex-col gap-4">
@@ -110,10 +125,9 @@ export function DataTable<TData extends RowData>({
               {Math.min(
                 (table.state.pagination.pageIndex + 1) *
                   table.state.pagination.pageSize,
-                data.length,
+                rowCount,
               )}{" "}
-              of{" "}
-              <span className="font-medium text-foreground">{data.length}</span>{" "}
+              of <span className="font-medium text-foreground">{rowCount}</span>{" "}
               entries
             </div>
             <div className="flex items-center gap-x-2">

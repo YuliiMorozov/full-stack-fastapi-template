@@ -1,4 +1,4 @@
-import { Briefcase, Home, Users } from "lucide-react"
+import { BarChart3, Briefcase, Home, Users } from "lucide-react"
 
 import { SidebarAppearance } from "@/components/Common/Appearance"
 import { Logo } from "@/components/Common/Logo"
@@ -9,6 +9,7 @@ import {
   SidebarHeader,
 } from "@/components/ui/sidebar"
 import useAuth from "@/hooks/useAuth"
+import { canViewMetrics, canViewUsers } from "@/lib/roles"
 import { type Item, Main } from "./Main"
 import { User } from "./User"
 
@@ -20,9 +21,15 @@ const baseItems: Item[] = [
 export function AppSidebar() {
   const { user: currentUser } = useAuth()
 
-  const items = currentUser?.is_superuser
-    ? [...baseItems, { icon: Users, title: "Admin", path: "/admin" }]
-    : baseItems
+  const items: Item[] = [
+    ...baseItems,
+    ...(canViewUsers(currentUser)
+      ? [{ icon: Users, title: "Users", path: "/admin" }]
+      : []),
+    ...(canViewMetrics(currentUser)
+      ? [{ icon: BarChart3, title: "Metrics", path: "/metrics" }]
+      : []),
+  ]
 
   return (
     <Sidebar collapsible="icon">

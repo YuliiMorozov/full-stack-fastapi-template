@@ -1,74 +1,96 @@
-import { useSuspenseQuery } from "@tanstack/react-query"
-import { createFileRoute, redirect } from "@tanstack/react-router"
-import { Suspense } from "react"
+import { useQuery } from "@tanstack/react-query"
+import { createFileRoute, Navigate } from "@tanstack/react-router"
+import type { PaginationState } from "@tanstack/react-table"
+import { useEffect, useState } from "react"
 
 import { type UserPublic, UsersService } from "@/client"
 import AddUser from "@/components/Admin/AddUser"
-import { columns, type UserTableData } from "@/components/Admin/columns"
+import { columns } from "@/components/Admin/columns"
 import { DataTable } from "@/components/Common/DataTable"
 import PendingUsers from "@/components/Pending/PendingUsers"
-import useAuth from "@/hooks/useAuth"
+import {
+  checkPageAccess,
+  usePageAccess,
+  useRefreshPageAccess,
+} from "@/hooks/usePageAccess"
+import { canManageUsers, canViewUsers } from "@/lib/roles"
 
-function getUsersQueryOptions() {
-  return {
-    queryFn: async () =>
-      (await UsersService.readUsers({ query: { skip: 0, limit: 100 } })).data,
-    queryKey: ["users"],
-  }
-}
+const usersKey = "users"
 
 export const Route = createFileRoute("/_layout/admin")({
   component: Admin,
-  beforeLoad: async () => {
-    const { data: user } = await UsersService.readUserMe()
-    if (!user.is_superuser) {
-      throw redirect({
-        to: "/",
-      })
-    }
-  },
+  beforeLoad: () => checkPageAccess(canViewUsers),
   head: () => ({
-    meta: [
-      {
-        title: "Admin - FastAPI Template",
-      },
-    ],
+    meta: [{ title: "Users - FastAPI Template" }],
   }),
 })
 
-function UsersTableContent() {
-  const { user: currentUser } = useAuth()
-  const { data: users } = useSuspenseQuery(getUsersQueryOptions())
+function UsersTable({ currentUser }: { currentUser: UserPublic }) {
+  const [pagination, setPagination] = useState<PaginationState>({
+    pageIndex: 0,
+    pageSize: 10,
+  })
+  const { pageIndex, pageSize } = pagination
+  const { data, error } = useQuery({
+    queryKey: [usersKey, pageIndex, pageSize],
+    queryFn: async ({ signal }) =>
+      (
+        await UsersService.readUsers({
+          query: { skip: pageIndex * pageSize, limit: pageSize },
+          signal,
+        })
+      ).data,
+  })
+  const forbidden = useRefreshPageAccess(error, usersKey)
+  const lastPage = data
+    ? Math.max(0, Math.ceil(data.count / pageSize) - 1)
+    : pageIndex
 
-  const tableData: UserTableData[] = users.data.map((user: UserPublic) => ({
-    ...user,
-    isCurrentUser: currentUser?.id === user.id,
-  }))
+  useEffect(() => {
+    if (pageIndex > lastPage) setPagination({ pageIndex: lastPage, pageSize })
+  }, [lastPage, pageIndex, pageSize])
 
-  return <DataTable columns={columns} data={tableData} />
-}
+  if (forbidden) return <Navigate to="/" />
+  if (error) return <p role="alert">Could not load users.</p>
+  if (!data) return <PendingUsers />
 
-function UsersTable() {
   return (
-    <Suspense fallback={<PendingUsers />}>
-      <UsersTableContent />
-    </Suspense>
+    <DataTable
+      columns={columns}
+      data={data.data.map((user) => ({
+        ...user,
+        isCurrentUser: currentUser.id === user.id,
+      }))}
+      serverPagination={{
+        state: pagination,
+        setPagination,
+        rowCount: data.count,
+      }}
+    />
   )
 }
 
 function Admin() {
+  const { data: user, denied, isError } = usePageAccess(canViewUsers, usersKey)
+  if (denied) return <Navigate to="/" />
+  if (isError) return <p role="alert">Could not check access.</p>
+  if (!user) return <PendingUsers />
+  const canManage = canManageUsers(user)
+
   return (
     <div className="flex flex-col gap-6">
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Users</h1>
           <p className="text-muted-foreground">
-            Manage user accounts and permissions
+            {canManage
+              ? "Manage user accounts and permissions"
+              : "View user accounts"}
           </p>
         </div>
-        <AddUser />
+        {canManage && <AddUser />}
       </div>
-      <UsersTable />
+      <UsersTable currentUser={user} />
     </div>
   )
 }

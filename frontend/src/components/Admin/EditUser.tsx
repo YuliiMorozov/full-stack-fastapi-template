@@ -5,7 +5,7 @@ import { useState } from "react"
 import { useForm } from "react-hook-form"
 import { z } from "zod"
 
-import { type UserPublic, UsersService } from "@/client"
+import { type AdminUserUpdate, type UserPublic, UsersService } from "@/client"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
@@ -29,7 +29,9 @@ import {
 import { Input } from "@/components/ui/input"
 import { LoadingButton } from "@/components/ui/loading-button"
 import useCustomToast from "@/hooks/useCustomToast"
+import { USER_ROLES } from "@/lib/roles"
 import { handleError } from "@/utils"
+import UserRoleSelect from "./UserRoleSelect"
 
 const formSchema = z
   .object({
@@ -41,7 +43,7 @@ const formSchema = z
       .optional()
       .or(z.literal("")),
     confirm_password: z.string().optional(),
-    is_superuser: z.boolean().optional(),
+    role: z.enum(USER_ROLES),
     is_active: z.boolean().optional(),
   })
   .refine((data) => !data.password || data.password === data.confirm_password, {
@@ -61,20 +63,22 @@ const EditUser = ({ user, onSuccess }: EditUserProps) => {
   const queryClient = useQueryClient()
   const { showSuccessToast, showErrorToast } = useCustomToast()
 
+  const userFields = {
+    email: user.email,
+    full_name: user.full_name ?? undefined,
+    role: user.role ?? "member",
+    is_active: user.is_active,
+  }
   const form = useForm<FormData>({
     resolver: zodResolver(formSchema),
     mode: "onBlur",
     criteriaMode: "all",
-    defaultValues: {
-      email: user.email,
-      full_name: user.full_name ?? undefined,
-      is_superuser: user.is_superuser,
-      is_active: user.is_active,
-    },
+    defaultValues: userFields,
   })
 
+  const { dirtyFields, defaultValues } = form.formState
   const mutation = useMutation({
-    mutationFn: (data: FormData) =>
+    mutationFn: (data: AdminUserUpdate) =>
       UsersService.updateUser({ path: { user_id: user.id }, body: data }),
     onSuccess: () => {
       showSuccessToast("User updated successfully")
@@ -88,19 +92,33 @@ const EditUser = ({ user, onSuccess }: EditUserProps) => {
   })
 
   const onSubmit = (data: FormData) => {
-    // exclude confirm_password from submission data and remove password if empty
-    const { confirm_password: _, ...submitData } = data
-    if (!submitData.password) {
-      delete submitData.password
+    const body: AdminUserUpdate = {}
+    if (dirtyFields.email) body.email = data.email
+    if (dirtyFields.full_name) body.full_name = data.full_name || null
+    if (dirtyFields.password && data.password) body.password = data.password
+    if (dirtyFields.role) body.role = data.role
+    if (dirtyFields.is_active) body.is_active = data.is_active
+    if (Object.keys(body).length === 0) {
+      setIsOpen(false)
+      return
     }
-    mutation.mutate(submitData)
+    if (dirtyFields.role || dirtyFields.is_active) {
+      body.expected_access = {
+        role: defaultValues?.role ?? "member",
+        is_active: defaultValues?.is_active ?? true,
+      }
+    }
+    mutation.mutate(body)
   }
 
   return (
     <Dialog open={isOpen} onOpenChange={setIsOpen}>
       <DropdownMenuItem
         onSelect={(e) => e.preventDefault()}
-        onClick={() => setIsOpen(true)}
+        onClick={() => {
+          form.reset(userFields)
+          setIsOpen(true)
+        }}
       >
         <Pencil />
         Edit User
@@ -188,17 +206,12 @@ const EditUser = ({ user, onSuccess }: EditUserProps) => {
 
               <FormField
                 control={form.control}
-                name="is_superuser"
+                name="role"
                 render={({ field }) => (
-                  <FormItem className="flex items-center gap-3 space-y-0">
-                    <FormControl>
-                      <Checkbox
-                        checked={field.value}
-                        onCheckedChange={field.onChange}
-                      />
-                    </FormControl>
-                    <FormLabel className="font-normal">Is superuser?</FormLabel>
-                  </FormItem>
+                  <UserRoleSelect
+                    value={field.value}
+                    onChange={field.onChange}
+                  />
                 )}
               />
 

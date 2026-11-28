@@ -15,16 +15,24 @@ const isLoggedIn = () => {
   return localStorage.getItem("access_token") !== null
 }
 
+export const currentUserKey = ["currentUser"] as const
+
+export function useCurrentUser(refreshAccess = false) {
+  return useQuery<UserPublic, Error>({
+    queryKey: currentUserKey,
+    queryFn: async ({ signal }) =>
+      (await UsersService.readUserMe({ signal })).data,
+    enabled: isLoggedIn(),
+    refetchInterval: refreshAccess ? 5000 : false,
+  })
+}
+
 const useAuth = () => {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const { showErrorToast } = useCustomToast()
 
-  const { data: user } = useQuery<UserPublic | null, Error>({
-    queryKey: ["currentUser"],
-    queryFn: async () => (await UsersService.readUserMe()).data,
-    enabled: isLoggedIn(),
-  })
+  const { data: user } = useCurrentUser()
 
   const signUpMutation = useMutation({
     mutationFn: (data: UserRegister) =>
@@ -42,6 +50,7 @@ const useAuth = () => {
     const response = await LoginService.loginAccessToken({
       body: data,
     })
+    queryClient.removeQueries()
     localStorage.setItem("access_token", response.data.access_token)
   }
 
@@ -55,6 +64,7 @@ const useAuth = () => {
 
   const logout = () => {
     localStorage.removeItem("access_token")
+    queryClient.clear()
     navigate({ to: "/login" })
   }
 
